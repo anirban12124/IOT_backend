@@ -1,24 +1,11 @@
 """
-telegram_webhook.py
--------------------
-Handles incoming webhook POST requests from Telegram's servers.
+telegram_webhook.py — UPDATED: Extracts plant name from /analysis command
 
-Endpoint: POST /api/telegram-webhook
-
-This is the URL you register with Telegram via:
-  https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://your-server.com/api/telegram-webhook
-
-Telegram sends ALL messages to this endpoint. We inspect the text
-and route accordingly:
-
-  /data      → Tell ESP32 to read sensors and send directly to Telegram
-  /analysis  → Send "please wait", tell ESP32 to gather data for AI pipeline
-  /start     → Welcome message
-  (anything) → Help message
-
-CRITICAL: Always return 200 OK to Telegram, even if something fails
-internally. If you return 4xx/5xx, Telegram will retry the webhook
-repeatedly and flood your server.
+Examples:
+  "/analysis"           → plant_name = None
+  "/analysis cactus"    → plant_name = "cactus"
+  "/analysis Snake Plant" → plant_name = "Snake Plant"
+  "/analysis  "         → plant_name = None (whitespace only)
 """
 
 import logging
@@ -34,20 +21,59 @@ router = APIRouter()
 
 
 # =====================================================================
-#  BACKGROUND TASK: Handle /analysis pipeline
-#  This runs after the 200 OK is returned to Telegram.
-#  It orchestrates: ESP32 command → wait for data → fire to HF
+#  HELPER: Extract plant name from message text
 # =====================================================================
-async def handle_analysis_pipeline(chat_id: str):
+def extract_plant_name(text: str) -> str | None:
     """
-    Background task that manages the full /analysis flow:
-      1. Send GATHER_DATA command to ESP32
-      2. Wait for ESP32 to respond with sensor data
-      3. Fire sensor data + chat_id to Hugging Face
-      4. Handle errors at each step
+    Extract the plant name from an /analysis command.
+
+    Args:
+        text: Full message text, e.g. "/analysis cactus"
+
+    Returns:
+        Plant name string or None if not provided.
+
+    Examples:
+        "/analysis"              → None
+        "/analysis cactus"       → "cactus"
+        "/analysis Snake Plant"  → "Snake Plant"
+        "/analysis   "           → None
+        "/analysis@botname rose" → "rose"
+    """
+    if not text:
+        return None
+
+    # Remove the /analysis command (handle @botname suffix too)
+    # e.g., "/analysis@PlantMonitorBot cactus"
+    parts = text.strip().split(maxsplit=1)
+
+    # parts[0] is "/analysis" or "/analysis@botname"
+    # parts[1] (if exists) is the plant name
+    if len(parts) < 2:
+        return None
+
+    plant_name = parts[1].strip()
+
+    # Return None if empty after stripping
+    if not plant_name:
+        return None
+
+    # Capitalize nicely for display
+    # "cactus" → "Cactus", "snake plant" → "Snake Plant"
+    plant_name = plant_name.title()
+
+    return plant_name
+
+
+# =====================================================================
+#  BACKGROUND TASK: Handle /analysis pipeline
+# =====================================================================
+async def handle_analysis_pipeline(chat_id: str, plant_name: str | None = None):
+    """
+    Background task for /analysis.
+    Now carries optional plant_name through to HF.
     """
     try:
-        # ── Step 1: Check ESP32 is connected ─────────────────────────
         if not manager.is_esp32_connected:
             await send_message(
                 chat_id,
@@ -57,7 +83,6 @@ async def handle_analysis_pipeline(chat_id: str):
             )
             return
 
-        # ── Step 2: Set up pending request and send command ──────────
         await manager.set_pending_request(chat_id)
         sent = await manager.send_to_esp32("COMMAND:GATHER_DATA")
 
@@ -69,26 +94,25 @@ async def handle_analysis_pipeline(chat_id: str):
             )
             return
 
-        # ── Step 3: Wait for ESP32 to send data back ────────────────
         sensor_data = await manager.wait_for_sensor_data(timeout=10.0)
 
         if sensor_data is None:
-            # Clean up the pending request
             await manager.get_and_clear_pending()
             await send_message(
                 chat_id,
                 "⏱ *Timeout*\n\n"
-                "The plant monitor didn't respond in time. "
-                "It may be busy or experiencing connectivity issues.\n\n"
+                "The plant monitor didn't respond in time.\n\n"
                 "Please try /analysis again."
             )
             return
 
-        # ── Step 4: Fire to Hugging Face ─────────────────────────────
         logger.info(f"Sensor data received, firing to HF for chat {chat_id}")
         logger.info(f"Sensor data: {sensor_data}")
+        if plant_name:
+            logger.info(f"Plant name: {plant_name}")
 
-        hf_success = await fire_to_hf(chat_id, sensor_data)
+        # ── Fire to HF with plant_name ───────────────────────────────
+        hf_success = await fire_to_hf(chat_id, sensor_data, plant_name)
 
         if not hf_success:
             await send_message(
@@ -104,9 +128,8 @@ async def handle_analysis_pipeline(chat_id: str):
             )
             return
 
-        # Clean up
         await manager.get_and_clear_pending()
-        logger.info(f"Analysis pipeline complete for chat {chat_id} — handed off to HF")
+        logger.info(f"Analysis pipeline complete for chat {chat_id}")
 
     except Exception as e:
         logger.error(f"Analysis pipeline error: {e}", exc_info=True)
@@ -118,18 +141,14 @@ async def handle_analysis_pipeline(chat_id: str):
                 "Please try /analysis again."
             )
         except Exception:
-            pass  # Last resort — don't crash the background task
+            pass
 
 
 # =====================================================================
-#  BACKGROUND TASK: Handle /data pipeline
+#  BACKGROUND TASK: Handle /data pipeline (unchanged)
 # =====================================================================
 async def handle_data_request(chat_id: str):
-    """
-    Background task for the /data command.
-    Sends COMMAND:SEND_DATA:<chat_id> to ESP32.
-    ESP32 handles reading sensors and sending to Telegram directly.
-    """
+    """Send COMMAND:SEND_DATA to ESP32 for direct Telegram delivery."""
     try:
         if not manager.is_esp32_connected:
             await send_message(
@@ -169,77 +188,89 @@ async def handle_data_request(chat_id: str):
     "/api/telegram-webhook",
     response_model=WebhookResponse,
     summary="Telegram Webhook Receiver",
-    description="Receives all messages from Telegram and routes them.",
 )
 async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
     """
     Main entry point for all Telegram messages.
-
-    ALWAYS returns 200 OK — never return errors to Telegram
-    or it will retry and flood the server.
+    Now parses plant name from /analysis commands.
     """
     try:
-        # ── Parse the raw JSON ───────────────────────────────────────
         raw_body = await request.json()
         logger.info(f"Webhook received: {raw_body}")
 
-        # Validate with Pydantic
         update = TelegramUpdate(**raw_body)
 
-        # ── Check if this is a message with text ─────────────────────
         if update.message is None or update.message.text is None:
             logger.info("Received non-text update, ignoring")
             return WebhookResponse(status="ok")
 
         chat_id = str(update.message.chat.id)
-        text = update.message.text.strip().lower()
+        raw_text = update.message.text.strip()
+        text_lower = raw_text.lower()
 
-        logger.info(f"Chat {chat_id} sent: '{text}'")
+        logger.info(f"Chat {chat_id} sent: '{raw_text}'")
 
         # ── ROUTE: /start ────────────────────────────────────────────
-        if text == "/start":
+        if text_lower == "/start":
             await send_message(
                 chat_id,
                 "🌱 *Welcome to Plant Monitor Bot!*\n\n"
                 "I help you keep your plants happy and healthy.\n\n"
                 "📋 *Available Commands:*\n"
                 "/data — Get live sensor readings\n"
-                "/analysis — Run AI-powered plant health analysis\n\n"
+                "/analysis — Run AI plant health analysis\n"
+                "/analysis cactus — Personalized analysis for your plant\n\n"
+                "💡 *Tip:* Add your plant name after /analysis for "
+                "species-specific care advice!\n\n"
                 f"{'🟢 ESP32 is online' if manager.is_esp32_connected else '🔴 ESP32 is offline'}"
             )
 
         # ── ROUTE: /data ─────────────────────────────────────────────
-        elif text == "/data":
+        elif text_lower == "/data":
             logger.info(f"Processing /data for chat {chat_id}")
-            # Run in background so we return 200 immediately
             background_tasks.add_task(handle_data_request, chat_id)
 
-        # ── ROUTE: /analysis ─────────────────────────────────────────
-        elif text == "/analysis":
-            logger.info(f"Processing /analysis for chat {chat_id}")
+        # ── ROUTE: /analysis [plant_name] ────────────────────────────
+        elif text_lower.startswith("/analysis"):
+            # Extract optional plant name from the raw (non-lowered) text
+            plant_name = extract_plant_name(raw_text)
 
-            # Send the "buying time" message immediately
-            await send_message(
-                chat_id,
-                "🔬 *Gathering data and waking up the AI, please wait...*"
+            logger.info(
+                f"Processing /analysis for chat {chat_id}"
+                f"{f' (plant: {plant_name})' if plant_name else ''}"
             )
 
-            # Run the heavy pipeline in the background
-            background_tasks.add_task(handle_analysis_pipeline, chat_id)
+            # Send personalized "please wait" message
+            if plant_name:
+                await send_message(
+                    chat_id,
+                    f"🔬 *Analyzing your {plant_name}...*\n"
+                    f"Gathering sensor data and waking up the AI, please wait..."
+                )
+            else:
+                await send_message(
+                    chat_id,
+                    "🔬 *Gathering data and waking up the AI, please wait...*\n\n"
+                    "💡 _Tip: Use_ `/analysis cactus` _for plant-specific advice!_"
+                )
 
-        # ── ROUTE: Unknown command ───────────────────────────────────
+            # Run pipeline with plant_name
+            background_tasks.add_task(
+                handle_analysis_pipeline, chat_id, plant_name
+            )
+
+        # ── ROUTE: Unknown ───────────────────────────────────────────
         else:
             await send_message(
                 chat_id,
                 "🤖 I don't understand that command.\n\n"
                 "📋 *Available Commands:*\n"
                 "/data — Get live sensor readings\n"
-                "/analysis — Run AI-powered plant health analysis"
+                "/analysis — Run AI plant health analysis\n"
+                "/analysis cactus — Personalized analysis for your plant"
             )
 
     except Exception as e:
-        # Log the error but STILL return 200 to Telegram
         logger.error(f"Webhook processing error: {e}", exc_info=True)
 
-    # ALWAYS return 200 OK to Telegram
     return WebhookResponse(status="ok")

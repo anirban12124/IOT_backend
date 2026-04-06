@@ -1,16 +1,5 @@
 """
-huggingface_service.py
-----------------------
-Handles the "fire-and-forget" HTTP POST to the Hugging Face Space.
-
-The backend sends the sensor data + chat_id to Hugging Face and
-immediately disconnects once it gets the 200 OK acknowledgment.
-It does NOT wait for the ML inference or OpenAI response.
-
-Hugging Face handles:
-  1. Running the ML model
-  2. Calling OpenAI for natural language generation
-  3. Delivering the final result to Telegram
+huggingface_service.py — UPDATED: Includes plant_name in HF payload
 """
 
 import logging
@@ -20,28 +9,22 @@ from app.config import settings
 logger = logging.getLogger("plant-monitor.huggingface")
 
 
-async def fire_to_hf(chat_id: str, sensor_data: dict) -> bool:
+async def fire_to_hf(
+    chat_id: str,
+    sensor_data: dict,
+    plant_name: str | None = None,
+) -> bool:
     """
-    Fire-and-forget: send sensor data to the Hugging Face Space
-    for ML inference and AI analysis.
-
-    The HF Space will:
-      1. Run ML model on the sensor data
-      2. Send the result to OpenAI for a human-readable summary
-      3. Deliver the final message to the user via Telegram
+    Fire-and-forget: send sensor data to HF Space for analysis.
+    Now includes optional plant_name for personalized results.
 
     Args:
-        chat_id:     Telegram chat ID (so HF knows where to send the result).
+        chat_id:     Telegram chat ID.
         sensor_data: Dict with temperature, humidity, soil_moisture.
+        plant_name:  Optional plant name (e.g., "Cactus", "Monstera").
 
     Returns:
-        True if the HF Space acknowledged receipt (200 OK).
-        False if the request failed.
-
-    IMPORTANT:
-        A True return does NOT mean the analysis is complete.
-        It only means HF received the request and will process it
-        in a background task.
+        True if HF acknowledged receipt (200 OK).
     """
     url = settings.HF_PREDICT_URL
 
@@ -50,41 +33,35 @@ async def fire_to_hf(chat_id: str, sensor_data: dict) -> bool:
         "sensor_data": sensor_data,
     }
 
+    # Only include plant_name if provided
+    if plant_name:
+        payload["plant_name"] = plant_name
+
     logger.info(f"Firing to HF: {url}")
     logger.info(f"Payload: {payload}")
 
     try:
-        # Increased timeout because HF Spaces can have cold starts
-        # (especially on free tier — first request after inactivity
-        # can take 20-30 seconds to wake up the container)
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(url, json=payload)
 
             if response.status_code == 200:
                 logger.info(
-                    f"HF acknowledged request for chat {chat_id} — "
-                    f"response: {response.json()}"
+                    f"HF acknowledged request for chat {chat_id}"
+                    f"{f' (plant: {plant_name})' if plant_name else ''}"
                 )
                 return True
             else:
                 logger.error(
-                    f"HF returned unexpected status: {response.status_code} — "
-                    f"{response.text}"
+                    f"HF returned: {response.status_code} — {response.text}"
                 )
                 return False
 
     except httpx.TimeoutException:
-        logger.error(
-            "HF Space timeout — the Space might be sleeping (cold start). "
-            "Free-tier Spaces go to sleep after ~15 min of inactivity."
-        )
+        logger.error("HF Space timeout — may be sleeping (cold start)")
         return False
 
     except httpx.ConnectError:
-        logger.error(
-            f"Cannot connect to HF Space at {url}. "
-            "Check that the Space is running and the URL is correct."
-        )
+        logger.error(f"Cannot connect to HF Space at {url}")
         return False
 
     except httpx.RequestError as e:
