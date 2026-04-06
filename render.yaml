@@ -1,0 +1,41 @@
+# =================================================================
+#  render.yaml — Render Infrastructure as Code (Blueprint)
+#
+#  This file tells Render exactly how to deploy your service.
+#  Place it in the root of your backend/ directory.
+#
+#  Deploy via:
+#    1. Push to GitHub
+#    2. Go to https://dashboard.render.com/blueprints
+#    3. Connect your repo → Render reads this file automatically
+#
+#  OR just connect your repo as a "New Web Service" and configure
+#  manually in the dashboard (this file is optional but recommended).
+# =================================================================
+
+services:
+  - type: web
+    name: plant-monitor-backend
+    runtime: docker                    # Uses the Dockerfile
+    region: oregon                     # Choose: oregon, frankfurt, singapore, ohio
+    plan: starter                      # "free" or "starter" (\$7/mo — recommended)
+
+    # ── Render assigns PORT automatically ────────────────────────
+    # No need to set PORT here — Render injects it
+
+    # ── Environment Variables ────────────────────────────────────
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false                    # Must be set manually in dashboard
+      - key: HF_SPACE_URL
+        sync: false                    # Must be set manually in dashboard
+      - key: HTTP_TIMEOUT
+        value: "15"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+
+    # ── Health Check ─────────────────────────────────────────────
+    healthCheckPath: /health
+
+    # ── Auto-deploy on push ──────────────────────────────────────
+    autoDeploy: true

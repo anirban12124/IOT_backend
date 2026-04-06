@@ -1,22 +1,26 @@
 # =================================================================
-#  Dockerfile — Smart Plant Monitor Backend
+#  Dockerfile — Smart Plant Monitor Backend (Render)
 #
-#  Build:  docker build -t plant-monitor-backend .
-#  Run:    docker run -p 8000:8000 --env-file .env plant-monitor-backend
+#  Render-specific notes:
+#    - Render injects a PORT env var at runtime (e.g., 10000)
+#    - The app MUST listen on 0.0.0.0:$PORT
+#    - Render provides HTTPS termination automatically
+#    - Do NOT hardcode the port
 # =================================================================
 
-# ── Stage 1: Base image ─────────────────────────────────────────
+# ── Base Image ──────────────────────────────────────────────────
 FROM python:3.12-slim
 
 # ── Metadata ────────────────────────────────────────────────────
 LABEL maintainer="Smart Plant Monitor"
-LABEL description="Backend relay server for IoT plant monitoring"
+LABEL description="Backend relay server for IoT plant monitoring (Render)"
 
 # ── Environment variables ───────────────────────────────────────
-# Don't write .pyc files
 ENV PYTHONDONTWRITEBYTECODE=1
-# Don't buffer stdout/stderr (important for Docker logging)
 ENV PYTHONUNBUFFERED=1
+
+# ── Default PORT (Render overrides this at runtime) ─────────────
+ENV PORT=8000
 
 # ── Working directory ───────────────────────────────────────────
 WORKDIR /app
@@ -29,14 +33,19 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # ── Copy application code ──────────────────────────────────────
 COPY . .
 
-# ── Expose port ─────────────────────────────────────────────────
-EXPOSE 8000
-
-# ── Health check ────────────────────────────────────────────────
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import httpx; r = httpx.get('http://localhost:8000/health'); assert r.status_code == 200"
+# ── Expose (informational — Render uses PORT env var) ──────────
+EXPOSE ${PORT}
 
 # ── Run the server ──────────────────────────────────────────────
-# IMPORTANT: --workers 1 because WebSocket state is in-memory.
-# Multiple workers = multiple ConnectionManager instances = broken.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+#
+#  CRITICAL RENDER NOTES:
+#    1. MUST use shell form (not JSON array) so $PORT is expanded
+#       JSON form: ["uvicorn", ...] does NOT expand $PORT
+#       Shell form: uvicorn ... $PORT   DOES expand $PORT
+#
+#    2. --workers 1 because WebSocket state is in-memory
+#
+#    3. Render's health check hits the root URL by default
+#       Our / and /health endpoints handle this
+#
+CMD uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
